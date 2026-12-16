@@ -1,0 +1,340 @@
+"""Screen recognizer for the ARAM: Mayhem three-card augment choice.
+
+Fast path: locate the three bright name lines (OpenCV), then run RapidOCR
+recognition-only on each small crop (~50 ms total).
+Fallback: full RapidOCR detection over the card region (slower, more tolerant).
+"""
+import difflib
+import threading
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from core.data import norm_text
+
+
+class AugmentRecognizer:
+    def __init__(self, ds, roi=None, target_width=1200):
+        self.ds = ds
+        self.roi = roi or (0.05, 0.03, 0.95, 0.80)
+        self.target_width = target_width
+        self._engine = None
+        self._lock = threading.Lock()
+        self._names = [(aid, a.get("name") or "", norm_text(a.get("name")))
+                       for aid, a in ds.augments.items()]
+
+    def warm_up(self):
+        with self._lock:
+            self._get_engine()
+
+    def _get_engine(self):
+        if self._engine is None:
+            from rapidocr_onnxruntime import RapidOCR
+            self._engine = RapidOCR()
+        return self._engine
+
+    # ---- fuzzy name matching ----
+    def _match_line(self, text, min_score=0.5):
+        nl = norm_text(text)
+        if len(nl) < 2:
+            return None
+        best = None
+        for aid, name, nn in self._names:
+            if not nn:
+                continue
+            if nl == nn:
+                score = 1.0
+            elif nn in nl or nl in nn:
+                score = 0.95 - min(0.2, abs(len(nn) - len(nl)) * 0.05)
+            else:
+                ratio = difflib.SequenceMatcher(None, nl, nn).ratio()
+                recall = sum(1 for ch in set(nl) if ch in nn) / max(len(set(nl)), 1)
+                score = max(ratio, ratio * 0.6 + recall * 0.4)
+            if best is None or score > best[0]:
+                best = (score, aid, name)
+        if best and best[0] >= min_score:
+            return best
+        return None
+
+    # ---- fast path ----
+    @staticmethod
+    def _find_name_boxes(gray, W, H):
+        y0, y1 = int(H * 0.28), int(H * 0.58)
+        band = gray[y0:y1, :]
+        bright = cv2.threshold(band, 150, 255, cv2.THRESH_BINARY)[1]
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, int(W * 0.012)), 1))
+        merged = cv2.dilate(bright, kernel, iterations=2)
+        cnts, _ = cv2.findContours(merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        boxes = []
+        for c in cnts:
+            x, y, w, h = cv2.boundingRect(c)
+            if w < W * 0.035 or w > W * 0.40:
+                continue
+            if h < max(4, H * 0.010) or h > H * 0.075:
+                continue
+            boxes.append((int(x), int(y + y0), int(w), int(h)))
+
+        groups = []
+        for b in sorted(boxes, key=lambda b: b[1] + b[3] / 2.0):
+            cy = b[1] + b[3] / 2.0
+            placed = False
+            for g in groups:
+                if abs(g["cy"] - cy) <= H * 0.02:
+                    g["items"].append(b)
+                    g["cy"] = sum(i[1] + i[3] / 2.0 for i in g["items"]) / len(g["items"])
+                    placed = True
+                    break
+            if not placed:
+                groups.append({"cy": cy, "items": [b]})
+
+        best = None
+        for g in groups:
+            items = g["items"]
+            hs = sorted(i[3] for i in items)
+            med = hs[len(hs) // 2]
+            items = [i for i in items if abs(i[3] - med) <= max(2, med * 0.45)]
+            items.sort(key=lambda b: b[0])
+            sel = []
+            for b in items:
+                cx = b[0] + b[2] / 2.0
+                if all(abs(cx - (s[0] + s[2] / 2.0)) > W * 0.12 for s in sel):
+                    sel.append(b)
+            if not sel:
+                continue
+            score = len(sel) + min(sum(b[2] * b[3] for b in sel) / max(W * H * 0.01, 1), 3.0)
+            if len(sel) >= 3:
+                score += 5
+            if best is None or score > best[0]:
+                best = (score, sel)
+        sel = sorted(best[1], key=lambda b: b[0])[:3] if best else []
+        return sel
+
+    def _recognize_crop(self, pil_crop, min_h=44):
+        if pil_crop.height < min_h:
+            f = min_h / float(max(pil_crop.height, 1))
+            pil_crop = pil_crop.resize((int(pil_crop.width * f), int(pil_crop.height * f)), Image.LANCZOS)
+        arr = np.array(pil_crop.convert("RGB"))[:, :, ::-1].copy()
+        with self._lock:
+            engine = self._get_engine()
+            res, _ = engine(arr, use_det=False, use_cls=False)
+        if not res:
+            return "", 0.0
+        return res[0][0], float(res[0][1])
+
+    def precheck(self, image):
+        """Cheap scene gate: do card-name text rows exist? Returns boxes (no OCR)."""
+        try:
+            im = image.convert("RGB")
+            W, H = im.size
+            if W > 1440:
+                f = 1280.0 / float(W)
+                im = im.resize((1280, max(1, int(H * f))), Image.BILINEAR)
+            W, H = im.size
+            gray = cv2.cvtColor(np.array(im), cv2.COLOR_RGB2GRAY)
+            return self._find_name_boxes(gray, W, H)
+        except Exception:
+            return []
+
+    # ---- icon fallback (only augments with a unique icon, strict margin to avoid false hits) ----
+    def _init_icon_index(self):
+        if getattr(self, "_icon_tpls", None) is not None:
+            return
+        from core import paths
+        by_icon = {}
+        for aid, a in self.ds.augments.items():
+            ic = a.get("icon")
+            if ic:
+                by_icon.setdefault(ic, []).append(str(aid))
+        tpls = []
+        for ic, idlist in by_icon.items():
+            if len(idlist) != 1:
+                continue
+            try:
+                im = Image.open(paths.asset_path(ic)).convert("RGBA").resize((96, 96), Image.LANCZOS)
+            except Exception:
+                continue
+            arr = np.array(im).astype(np.float32)
+            alpha = arr[:, :, 3] / 255.0
+            lum = (0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]) * alpha
+            tpls.append((idlist[0], lum))
+        self._icon_tpls = tpls
+
+    def _match_icon(self, im, box, W, H):
+        try:
+            self._init_icon_index()
+            tpls = getattr(self, "_icon_tpls", None)
+            if not tpls:
+                return None
+            x, y, w, h = box
+            h = max(h, 4)
+            s0 = 8.6 * h
+            cx, cy = x + w / 2.0, y - 6.8 * h
+            pad = int(s0 * 0.45)
+            left, top = int(cx - s0 / 2 - pad), int(cy - s0 / 2 - pad)
+            right, bottom = int(cx + s0 / 2 + pad), int(cy + s0 / 2 + pad)
+            left, top = max(0, left), max(0, top)
+            right, bottom = min(W, right), min(H, bottom)
+            if right - left < 12 or bottom - top < 12:
+                return None
+            region = cv2.cvtColor(np.array(im.crop((left, top, right, bottom)).convert("RGB")), cv2.COLOR_RGB2GRAY).astype(np.float32)
+            scores = {}
+            for aid, lum in tpls:
+                best = -1.0
+                for sc in (0.82, 0.92, 1.02, 1.12):
+                    sz = int(s0 * sc)
+                    if sz < 10 or sz >= region.shape[0] or sz >= region.shape[1]:
+                        continue
+                    tpl = cv2.resize(lum, (sz, sz), interpolation=cv2.INTER_AREA)
+                    res = cv2.matchTemplate(region, tpl, cv2.TM_CCOEFF_NORMED)
+                    _, mx, _, _ = cv2.minMaxLoc(res)
+                    if mx > best:
+                        best = float(mx)
+                if best > 0:
+                    nm = (self.ds.augments.get(aid) or {}).get("name") or aid
+                    if best > scores.get(nm, 0):
+                        scores[nm] = best
+            if not scores:
+                return None
+            ranked = sorted(scores.items(), key=lambda kv: -kv[1])
+            name, score = ranked[0]
+            second = ranked[1][1] if len(ranked) > 1 else 0.0
+            if score < 0.90 or (score - second) < 0.04:
+                return None
+            aid = next((a for a, v in self.ds.augments.items() if v.get("name") == name), None)
+            if not aid:
+                return None
+            return {"id": str(aid), "name": name, "score": round(score, 3)}
+        except Exception:
+            return None
+
+    def recognize_fast(self, image):
+        im = image.convert("RGB")
+        W, H = im.size
+        gray = cv2.cvtColor(np.array(im), cv2.COLOR_RGB2GRAY)
+        boxes = self._find_name_boxes(gray, W, H)
+        found = []
+        attempts = ((0.16, 0.55, 44), (0.28, 0.85, 76))
+        for (x, y, w, h) in boxes:
+            best = None
+            for (px, py, min_h) in attempts:
+                crop = im.crop((max(0, x - int(w * px)), max(0, y - int(h * py)),
+                                min(W, x + w + int(w * px)), min(H, y + h + int(h * py))))
+                text, conf = self._recognize_crop(crop, min_h=min_h)
+                m = self._match_line(text)
+                if not m:
+                    continue
+                score, aid, name = m
+                combined = score * 0.7 + min(conf, 1.0) * 0.3
+                if combined < 0.55:
+                    continue
+                cand = {"id": aid, "name": name, "match": round(score, 3), "conf": round(conf, 3),
+                        "rank_score": round(combined, 3), "x": x + w / 2.0, "y": y + h / 2.0,
+                        "text": text, "method": "ocr"}
+                if best is None or cand["rank_score"] > best["rank_score"]:
+                    best = cand
+                if combined >= 0.92:
+                    break
+            if best is None:
+                hit = self._match_icon(im, (x, y, w, h), W, H)
+                if hit:
+                    best = {"id": hit["id"], "name": hit["name"], "match": hit["score"], "conf": hit["score"],
+                            "rank_score": round(hit["score"] * 0.85, 3), "x": x + w / 2.0, "y": y + h / 2.0,
+                            "text": "", "method": "icon"}
+            if best:
+                found.append(best)
+        by_id = {}
+        for f in found:
+            cur = by_id.get(f["id"])
+            if cur is None or f["rank_score"] > cur["rank_score"]:
+                by_id[f["id"]] = f
+        ordered = sorted(by_id.values(), key=lambda f: f["x"])
+        return {
+            "ok": len(ordered) >= 2,
+            "candidates": ordered,
+            "count": len(ordered),
+            "method": "fast",
+            "debug": {"boxes": len(boxes)},
+        }
+
+    # ---- slow fallback: full detection OCR over card region ----
+    def recognize_slow(self, image):
+        im = image.convert("RGB")
+        w, h = im.size
+        x0, y0, x1, y1 = self.roi
+        crop = im.crop((int(w * x0), int(h * y0), int(w * x1), int(h * y1)))
+        cw, ch = crop.size
+        scale = min(1.25, max(0.6, self.target_width / float(max(cw, 1))))
+        if abs(scale - 1.0) > 0.02:
+            crop = crop.resize((max(1, int(cw * scale)), max(1, int(ch * scale))), Image.LANCZOS)
+        arr = np.array(crop)[:, :, ::-1].copy()
+        with self._lock:
+            engine = self._get_engine()
+            result, _ = engine(arr)
+        lines = []
+        for box, text, conf in (result or []):
+            xs = [float(p[0]) for p in box]
+            ys = [float(p[1]) for p in box]
+            lines.append({
+                "text": text, "conf": float(conf),
+                "x": sum(xs) / 4.0 / scale + w * x0,
+                "y": sum(ys) / 4.0 / scale + h * y0,
+            })
+        matches = []
+        for ln in lines:
+            m = self._match_line(ln["text"])
+            if not m:
+                continue
+            score, aid, name = m
+            combined = score * 0.7 + min(ln["conf"], 1.0) * 0.3
+            if combined >= 0.55:
+                matches.append({
+                    "id": aid, "name": name, "match": round(score, 3), "conf": round(ln["conf"], 3),
+                    "rank_score": round(combined, 3), "x": ln["x"], "y": ln["y"], "text": ln["text"],
+                })
+        band = max(8.0, h * 0.045)
+        clusters = []
+        for m in sorted(matches, key=lambda x: x["y"]):
+            placed = False
+            for cl in clusters:
+                if abs(cl["y"] - m["y"]) <= band:
+                    cl["items"].append(m)
+                    cl["y"] = sum(i["y"] for i in cl["items"]) / len(cl["items"])
+                    placed = True
+                    break
+            if not placed:
+                clusters.append({"y": m["y"], "items": [m]})
+        chosen = None
+        if clusters:
+            chosen = max(clusters, key=lambda cl: (len({i["id"] for i in cl["items"]}),
+                                                   sum(i["rank_score"] for i in cl["items"])))
+        items = chosen["items"] if chosen else matches
+        by_id = {}
+        for m in items:
+            cur = by_id.get(m["id"])
+            if cur is None or m["rank_score"] > cur["rank_score"]:
+                by_id[m["id"]] = m
+        ordered = sorted(by_id.values(), key=lambda m: m["x"])[:3]
+        return {
+            "ok": len(ordered) >= 2,
+            "candidates": ordered,
+            "count": len(ordered),
+            "method": "slow",
+            "debug": {"lines": len(lines), "matches": len(matches)},
+        }
+
+    def recognize(self, image, allow_slow=True):
+        try:
+            res = self.recognize_fast(image)
+            if res["ok"] or not allow_slow:
+                return res
+        except Exception:
+            res = {"ok": False, "candidates": [], "count": 0, "method": "fast", "debug": {}}
+        if allow_slow:
+            try:
+                slow = self.recognize_slow(image)
+                if slow["ok"] or not res.get("candidates"):
+                    return slow
+            except Exception:
+                pass
+        return res

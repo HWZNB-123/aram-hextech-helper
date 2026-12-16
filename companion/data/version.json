@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "dataVersion": "16.24.2026-12-15",
+  "patch": "16.24",
+  "dataDate": "2026-12-15",
+  "dataBuild": "data/16.24-20261215-9ef25a21d7a7",
+  "builtAt": "2026-12-16 15:38:51",
+  "file": "companion_data.json",
+  "size": 3592123,
+  "sha256": "394752ee58a3dc631277c9d5f6293bbd862b31b7ede57a8511e39c42565905e2",
+  "counts": {
+    "champions": 173,
+    "augments": 235,
+    "items": 102
+  },
+  "notes": "ARAMKit 16.24 (2026-12-15) · offline pack for Hextech Helper"
+}

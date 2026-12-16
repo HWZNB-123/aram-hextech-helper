@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.spec
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+
+# Runtime data / logs / captures
+HextechHelper_data/
+*.log
+last_capture.png
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
