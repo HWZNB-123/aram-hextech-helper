@@ -60,54 +60,71 @@ class AugmentRecognizer:
     # ---- fast path ----
     @staticmethod
     def _find_name_boxes(gray, W, H):
+        """Locate the three card-name text lines (wide & short bright rows)."""
         y0, y1 = int(H * 0.28), int(H * 0.58)
         band = gray[y0:y1, :]
-        bright = cv2.threshold(band, 150, 255, cv2.THRESH_BINARY)[1]
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, int(W * 0.012)), 1))
-        merged = cv2.dilate(bright, kernel, iterations=2)
-        cnts, _ = cv2.findContours(merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        boxes = []
-        for c in cnts:
-            x, y, w, h = cv2.boundingRect(c)
-            if w < W * 0.035 or w > W * 0.40:
-                continue
-            if h < max(4, H * 0.010) or h > H * 0.075:
-                continue
-            boxes.append((int(x), int(y + y0), int(w), int(h)))
 
-        groups = []
-        for b in sorted(boxes, key=lambda b: b[1] + b[3] / 2.0):
-            cy = b[1] + b[3] / 2.0
-            placed = False
+        def best_for(thr):
+            bright = cv2.threshold(band, thr, 255, cv2.THRESH_BINARY)[1]
+            kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, int(W * 0.012)), 1))
+            merged = cv2.dilate(bright, kernel, iterations=2)
+            cnts, _ = cv2.findContours(merged, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            boxes = []
+            for c in cnts:
+                x, y, w, h = cv2.boundingRect(c)
+                if w < W * 0.035 or w > W * 0.40:
+                    continue
+                if h < max(4, H * 0.008) or h > H * 0.055:
+                    continue
+                # card-name lines are wide and short; icon highlights are taller blobs
+                if h > w * 0.40:
+                    continue
+                boxes.append((int(x), int(y + y0), int(w), int(h)))
+
+            groups = []
+            for b in sorted(boxes, key=lambda b: b[1] + b[3] / 2.0):
+                cy = b[1] + b[3] / 2.0
+                placed = False
+                for g in groups:
+                    if abs(g["cy"] - cy) <= H * 0.02:
+                        g["items"].append(b)
+                        g["cy"] = sum(i[1] + i[3] / 2.0 for i in g["items"]) / len(g["items"])
+                        placed = True
+                        break
+                if not placed:
+                    groups.append({"cy": cy, "items": [b]})
+
+            best = None
             for g in groups:
-                if abs(g["cy"] - cy) <= H * 0.02:
-                    g["items"].append(b)
-                    g["cy"] = sum(i[1] + i[3] / 2.0 for i in g["items"]) / len(g["items"])
-                    placed = True
-                    break
-            if not placed:
-                groups.append({"cy": cy, "items": [b]})
+                items = g["items"]
+                hs = sorted(i[3] for i in items)
+                med = hs[len(hs) // 2]
+                items = [i for i in items if abs(i[3] - med) <= max(1, med * 0.30)]
+                items.sort(key=lambda b: b[0])
+                sel = []
+                for b in items:
+                    cx = b[0] + b[2] / 2.0
+                    if all(abs(cx - (s[0] + s[2] / 2.0)) > W * 0.12 for s in sel):
+                        sel.append(b)
+                if not sel:
+                    continue
+                score = len(sel) + min(sum(b[2] * b[3] for b in sel) / max(W * H * 0.01, 1), 3.0)
+                if len(sel) >= 3:
+                    score += 5
+                if best is None or score > best[0]:
+                    best = (score, sel)
+            return best
 
-        best = None
-        for g in groups:
-            items = g["items"]
-            hs = sorted(i[3] for i in items)
-            med = hs[len(hs) // 2]
-            items = [i for i in items if abs(i[3] - med) <= max(2, med * 0.45)]
-            items.sort(key=lambda b: b[0])
-            sel = []
-            for b in items:
-                cx = b[0] + b[2] / 2.0
-                if all(abs(cx - (s[0] + s[2] / 2.0)) > W * 0.12 for s in sel):
-                    sel.append(b)
-            if not sel:
+        overall = None
+        for thr in (150, 130, 175, 110):
+            r = best_for(thr)
+            if r is None:
                 continue
-            score = len(sel) + min(sum(b[2] * b[3] for b in sel) / max(W * H * 0.01, 1), 3.0)
-            if len(sel) >= 3:
-                score += 5
-            if best is None or score > best[0]:
-                best = (score, sel)
-        sel = sorted(best[1], key=lambda b: b[0])[:3] if best else []
+            if overall is None or r[0] > overall[0]:
+                overall = r
+            if len(r[1]) >= 3 and r[0] >= 8:
+                break
+        sel = sorted(overall[1], key=lambda b: b[0])[:3] if overall else []
         return sel
 
     def _recognize_crop(self, pil_crop, min_h=44):
@@ -214,7 +231,7 @@ class AugmentRecognizer:
         gray = cv2.cvtColor(np.array(im), cv2.COLOR_RGB2GRAY)
         boxes = self._find_name_boxes(gray, W, H)
         found = []
-        attempts = ((0.16, 0.55, 44), (0.28, 0.85, 76))
+        attempts = ((0.16, 0.55, 44), (0.28, 0.85, 76), (0.42, 1.05, 120))
         for (x, y, w, h) in boxes:
             best = None
             for (px, py, min_h) in attempts:
@@ -235,12 +252,6 @@ class AugmentRecognizer:
                     best = cand
                 if combined >= 0.92:
                     break
-            if best is None:
-                hit = self._match_icon(im, (x, y, w, h), W, H)
-                if hit:
-                    best = {"id": hit["id"], "name": hit["name"], "match": hit["score"], "conf": hit["score"],
-                            "rank_score": round(hit["score"] * 0.85, 3), "x": x + w / 2.0, "y": y + h / 2.0,
-                            "text": "", "method": "icon"}
             if best:
                 found.append(best)
         by_id = {}
