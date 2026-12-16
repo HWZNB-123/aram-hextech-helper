@@ -36,6 +36,8 @@ class App:
         self.owned = []
         self.miss_count = 0
         self.auto_scan = bool(self.settings.get("auto_scan", True))
+        if "--demo" in sys.argv:
+            self.auto_scan = True
         self.user_overlay_on = True
         self.scanning = False
         self._scan_lock = threading.Lock()
@@ -62,6 +64,8 @@ class App:
         self._hotkeys = self._load_hotkeys()
         self.overlay_dragging = False
         self._no_card_since = None
+        self._boxes_no_text_since = None
+        self._heartbeat_ts = 0.0
         self._round_started_ts = 0.0
         self._round_rect = None
         self._clicks = []
@@ -444,6 +448,7 @@ class App:
         self._round_pick_id = None
         self.last_round = None
         self._auto_picked = False
+        self._boxes_no_text_since = None
         self.control.set_hero(champ.get("name") if champ else "")
         self.control.set_candidates([])
         self.control.set_owned([])
@@ -595,20 +600,46 @@ class App:
                 img.save(os.path.join(paths.log_dir(), "last_capture.png"))
             except Exception:
                 pass
+            pc = None
             if not manual:
                 # cheap scene gate: skip OCR entirely when no card-name rows exist
                 try:
                     boxes = self.recognizer.precheck(img)
+                    pc = len(boxes) if boxes is not None else None
                 except Exception:
-                    boxes = None
-                if boxes is not None and len(boxes) < 2:
+                    pc = None
+                if pc is not None and pc < 2:
+                    if not self.candidates and time.time() - getattr(self, "_heartbeat_ts", 0.0) > 60.0:
+                        self._heartbeat_ts = time.time()
+                        self.log("扫描中：当前未检测到三选一（预检文字行 %d）" % pc)
                     self._on_no_candidates(False, src)
                     return
             res = self.recognizer.recognize(img, allow_slow=manual)
+            cnt = res.get("count", 0)
+            if not manual and pc and pc >= 3 and cnt < 2:
+                if self.candidates:
+                    # a round is already on screen but OCR hiccuped: keep it and retry
+                    if self._boxes_no_text_since is None:
+                        self._boxes_no_text_since = time.time()
+                    self.miss_count = 0
+                    self._no_card_since = None
+                    if time.time() - self._boxes_no_text_since < 4.0 and cnt == 0:
+                        if time.time() - getattr(self, "_boxfail_log_ts", 0.0) > 6.0:
+                            self._boxfail_log_ts = time.time()
+                            self.log("检测到三选一文字行，但识别未命中强化名，继续重试…")
+                        return
+                else:
+                    self._boxes_no_text_since = None
+                    if cnt == 0 and time.time() - getattr(self, "_boxfail_log_ts", 0.0) > 6.0:
+                        self._boxfail_log_ts = time.time()
+                        self.log("检测到三选一文字行，但未识别出强化名，继续尝试…")
+            elif not manual:
+                self._boxes_no_text_since = None
             if manual:
                 self.log("识别结果：%d 张（方法 %s，%s）" % (
-                    res.get("count", 0), res.get("method"), res.get("debug")))
-            if res.get("count", 0) >= 2:
+                    cnt, res.get("method"), res.get("debug")))
+            need = 1 if (pc and pc >= 3) else 2
+            if cnt >= need:
                 self._on_candidates(res["candidates"], manual, src, rect)
             else:
                 self._on_no_candidates(manual, src)
@@ -659,16 +690,23 @@ class App:
                 self._round_rect = dict(rect)
         self._last_sig = sig
         self._no_card_since = None
+        self._boxes_no_text_since = None
         scored = recommend.recommend_candidates(self.ds, self.hero, ids, self.owned)
         raw_by_id = {str(r["id"]): r for r in raw}
         rr = rect or self._round_rect
+        rw = float(rr.get("width") or 0) if rr else 0.0
         for c in scored:
-            try:
-                c["pos"] = ids.index(c["id"])
-            except ValueError:
-                c["pos"] = 0
-            c["posLabel"] = ["左", "中", "右"][c["pos"]] if c["pos"] < 3 else ""
             r = raw_by_id.get(str(c["id"]))
+            if r and rw > 0:
+                frac = float(r.get("x", 0)) / rw
+                pos = 0 if frac < 0.39 else (1 if frac < 0.61 else 2)
+            else:
+                try:
+                    pos = ids.index(c["id"])
+                except ValueError:
+                    pos = 0
+            c["pos"] = pos
+            c["posLabel"] = ["左", "中", "右"][pos] if 0 <= pos < 3 else ""
             if r and rr:
                 c["screen_x"] = rr["left"] + float(r.get("x", 0))
                 c["screen_y"] = rr["top"] + float(r.get("y", 0))
@@ -806,8 +844,8 @@ class App:
         # correction of the most recent round once the cards are gone
         if (not self.candidates_by_pos) and self.last_round and self.last_round.get("by_pos"):
             cands = self.last_round.get("by_pos") or []
-            if 0 <= pos_idx < len(cands):
-                pick = cands[pos_idx]
+            pick = next((x for x in cands if int(x.get("pos", -1)) == pos_idx), None)
+            if pick is not None:
                 aid = str(pick.get("id"))
                 old = self.last_round.get("auto_id") or self.last_round.get("picked_id")
                 if old and old != aid and old in self.owned:
@@ -828,9 +866,9 @@ class App:
                 else:
                     self.log("已记录第 %d 张：%s" % (pos_idx + 1, pick.get("name")))
                 return
-        if pos_idx < 0 or pos_idx >= len(self.candidates_by_pos):
+        c = next((x for x in self.candidates_by_pos if int(x.get("pos", -1)) == pos_idx), None)
+        if c is None:
             return
-        c = self.candidates_by_pos[pos_idx]
         aid = str(c["id"])
         if self._round_pick_id and self._round_pick_id != aid and self._round_pick_id in self.owned:
             self.owned.remove(self._round_pick_id)
@@ -861,6 +899,7 @@ class App:
         self.last_round = None
         self._auto_picked = False
         self._no_card_since = None
+        self._boxes_no_text_since = None
         self.ui(self.control.set_owned, [])
         self.refresh_build_view()
         self.log("已清空已选强化。")
