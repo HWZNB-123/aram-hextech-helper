@@ -38,6 +38,15 @@ def _proc_name(hwnd):
         return ""
 
 
+def cursor_pos():
+    """Current mouse cursor position in screen pixels (or None)."""
+    try:
+        import win32api
+        return win32api.GetCursorPos()
+    except Exception:
+        return None
+
+
 def find_game_window():
     """Return client rect of the in-game window, or None."""
     if win32gui is None:

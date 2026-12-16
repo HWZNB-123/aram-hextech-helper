@@ -30,6 +30,21 @@ class Overlay:
         self.win.configure(bg=TRANSPARENT)
         self.label = tk.Label(self.win, bg=TRANSPARENT, bd=0, highlightthickness=0)
         self.label.pack()
+        self.toggle_cb = None
+        self._noactivate_applied = False
+        self.btn_win = tk.Toplevel(root)
+        self.btn_win.overrideredirect(True)
+        self.btn_win.attributes("-topmost", True)
+        try:
+            self.btn_win.attributes("-transparentcolor", TRANSPARENT)
+        except Exception:
+            pass
+        self.btn_win.configure(bg=TRANSPARENT)
+        self.btn_label = tk.Label(self.btn_win, bg=TRANSPARENT, bd=0, highlightthickness=0, cursor="hand2")
+        self.btn_label.pack()
+        self.btn_label.bind("<Button-1>", self._on_shrink_click)
+        self._btn_photo = None
+        self.btn_win.withdraw()
         self.mode = "idle"
         self.data = None
         self.visible = True
@@ -57,6 +72,10 @@ class Overlay:
         else:
             self.screen_rect = None
             self.win.withdraw()
+            try:
+                self.btn_win.withdraw()
+            except Exception:
+                pass
 
     def show_recommend(self, hero_name, candidates, owned=None, rec_build=None, advice=None):
         self.mode = "recommend"
@@ -129,6 +148,79 @@ class Overlay:
         if cb:
             cb(nx, ny)
 
+    def set_toggle_callback(self, cb):
+        self.toggle_cb = cb
+
+    def _on_shrink_click(self, _e=None):
+        try:
+            if callable(self.toggle_cb):
+                self.toggle_cb()
+        except Exception:
+            pass
+        return "break"
+
+    def _btn_should_expand(self):
+        if self.mode == "recommend":
+            return bool(self.settings.get("simple_mode", False))
+        if self.mode == "build":
+            return bool(self.settings.get("auto_fold", True))
+        return None
+
+    def _make_btn_image(self, s, show_plus):
+        bw = max(16, int(20 * s))
+        bh = max(15, int(18 * s))
+        img = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.rounded_rectangle([0, 0, bw - 1, bh - 1], radius=max(4, int(5 * s)),
+                            fill=(20, 28, 44, 242), outline=(233, 196, 122, 220), width=1)
+        col = (240, 208, 138, 255)
+        cx, cy = bw // 2, bh // 2
+        arm = max(3, int(4.2 * s))
+        th = max(1, int(1.6 * s))
+        d.line([cx - arm, cy, cx + arm, cy], fill=col, width=th)
+        if show_plus:
+            d.line([cx, cy - arm, cx, cy + arm], fill=col, width=th)
+        return img
+
+    def _apply_noactivate(self):
+        try:
+            import ctypes
+            hwnd = self.btn_win.winfo_id()
+            parent = ctypes.windll.user32.GetParent(hwnd)
+            target = parent or hwnd
+            GWL_EXSTYLE = -20
+            WS_EX_NOACTIVATE = 0x08000000
+            WS_EX_TOOLWINDOW = 0x00000080
+            cur = ctypes.windll.user32.GetWindowLongW(target, GWL_EXSTYLE)
+            ctypes.windll.user32.SetWindowLongW(target, GWL_EXSTYLE,
+                                                (cur | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) & 0xFFFFFFFF)
+            self._noactivate_applied = True
+        except Exception:
+            pass
+
+    def _update_shrink_button(self, s, x, y, w, h):
+        try:
+            expand = self._btn_should_expand()
+            if expand is None or self.dragging or not self.visible:
+                self.btn_win.withdraw()
+                return
+            img = self._make_btn_image(s, show_plus=expand)
+            self._btn_photo = ImageTk.PhotoImage(img)
+            self.btn_label.configure(image=self._btn_photo, width=img.width, height=img.height)
+            bx = x + w - img.width - max(2, int(4 * s))
+            by = y + max(2, int(3 * s))
+            self.btn_win.geometry("%dx%d+%d+%d" % (img.width, img.height, bx, by))
+            self.btn_win.deiconify()
+            self.btn_win.attributes("-topmost", True)
+            try:
+                self.btn_win.attributes("-alpha", max(0.88, float(self.settings.get("opacity", 0.94))))
+            except Exception:
+                pass
+            if not self._noactivate_applied:
+                self._apply_noactivate()
+        except Exception:
+            pass
+
     # ---------------- geometry ----------------
     def refresh(self):
         if not self.visible:
@@ -155,6 +247,7 @@ class Overlay:
             self.win.attributes("-topmost", True)
             self.win.attributes("-alpha", float(self.settings.get("opacity", 0.94)))
             self.screen_rect = (int(x), int(y), int(w), int(h))
+            self._update_shrink_button(self.scale, int(x), int(y), w, h)
         except Exception:
             pass
 
@@ -261,8 +354,8 @@ class Overlay:
         # header
         d.ellipse([pad, pad + int(5 * s), pad + int(7 * s), pad + int(12 * s)], fill=T.GOLD)
         d.text((pad + int(12 * s), pad + int(3 * s)), "海克斯三选一", font=T.get_font(11.5 * s, True), fill=T.GOLD)
-        hero = T.ellipsis(d, hero_name, T.get_font(10 * s), W * 0.42)
-        d.text((W - pad, pad + int(4 * s)), hero, font=T.get_font(10 * s), fill=T.MUTED, anchor="ra")
+        hero = T.ellipsis(d, hero_name, T.get_font(10 * s), W * 0.36)
+        d.text((W - pad - int(22 * s), pad + int(4 * s)), hero, font=T.get_font(10 * s), fill=T.MUTED, anchor="ra")
 
         y = pad + head_h
         if advice:
@@ -413,7 +506,7 @@ class Overlay:
         d.rounded_rectangle([0, 0, W - 1, H - 1], radius=int(15 * s), fill=T.BG, outline=T.BORDER, width=1)
         d.ellipse([pad, pad + int(5 * s), pad + int(7 * s), pad + int(12 * s)], fill=T.GOLD)
         d.text((pad + int(12 * s), pad + int(3 * s)), "海克斯三选一 · 简洁", font=T.get_font(11 * s, True), fill=T.GOLD)
-        d.text((W - pad, pad + int(4 * s)), T.ellipsis(d, hero_name, T.get_font(10 * s), W * 0.42),
+        d.text((W - pad - int(22 * s), pad + int(4 * s)), T.ellipsis(d, hero_name, T.get_font(10 * s), W * 0.36),
                font=T.get_font(10 * s), fill=T.MUTED, anchor="ra")
         y = pad + head_h
         if advice:
@@ -493,11 +586,11 @@ class Overlay:
         title = hero + ((" · " + arch) if arch else "")
         d.ellipse([pad, int(11 * s), pad + int(6 * s), int(17 * s)], fill=T.GOLD)
         d.text((pad + int(11 * s), int(14 * s)),
-               T.ellipsis(d, title, T.get_font(10.8 * s, True), W - pad * 2 - int(64 * s)),
+               T.ellipsis(d, title, T.get_font(10.8 * s, True), W - pad * 2 - int(64 * s) - int(20 * s)),
                font=T.get_font(10.8 * s, True), fill=T.TEXT, anchor="lm")
         gold = build.get("gold")
         if gold is not None:
-            d.text((W - pad, int(14 * s)), "金币 %d" % int(gold), font=T.get_font(8.6 * s),
+            d.text((W - pad - int(22 * s), int(14 * s)), "金币 %d" % int(gold), font=T.get_font(8.6 * s),
                    fill=T.GOLD, anchor="rm")
         next_text = build.get("next_text")
         n_owned = len(summary.get("owned") or [])
@@ -514,7 +607,7 @@ class Overlay:
             d.text((pad, int(34 * s)), T.ellipsis(d, line, T.get_font(8.8 * s), W - pad * 2 - int(40 * s)),
                    font=T.get_font(8.8 * s), fill=T.MUTED, anchor="lm")
             if n_owned:
-                d.text((W - pad, int(34 * s)), "已选%d" % n_owned, font=T.get_font(8.4 * s),
+                d.text((W - pad - int(22 * s), int(34 * s)), "已选%d" % n_owned, font=T.get_font(8.4 * s),
                        fill=T.MUTED, anchor="rm")
         hint = "按 %s 展开完整构筑 · %s 重扫" % (self._hk("fold", "F5"), self._hk("scan", "F6"))
         d.text((pad, int(52 * s)), hint, font=T.get_font(8.0 * s), fill=T.DIM, anchor="lm")
@@ -549,7 +642,7 @@ class Overlay:
         hero = "当前英雄 · " + (data.get("hero") or "未识别")
         d.text((pad, pad + int(3 * s)), T.ellipsis(d, hero, T.get_font(13 * s, True), W - 2 * pad),
                font=T.get_font(13 * s, True), fill=T.TEXT)
-        d.text((W - pad, pad + int(5 * s)), "ARAM: MAYHEM", font=T.get_font(8.5 * s), fill=T.DIM, anchor="ra")
+        d.text((W - pad - int(22 * s), pad + int(5 * s)), "ARAM: MAYHEM", font=T.get_font(8.5 * s), fill=T.DIM, anchor="ra")
         y = pad + head_h
         # owned augments
         d.text((pad, y), "已选强化", font=T.get_font(9.5 * s), fill=T.MUTED)

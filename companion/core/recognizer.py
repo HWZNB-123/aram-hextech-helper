@@ -83,7 +83,7 @@ class AugmentRecognizer:
                 if h < min_h or h > max_h:
                     continue
                 ar = w / float(max(h, 1))
-                if ar < 3.8 or ar > 13.0:
+                if ar < 2.5 or ar > 13.0:
                     continue
                 cx = x + w / 2.0
                 if cx < W * 0.14 or cx > W * 0.86:
@@ -125,7 +125,7 @@ class AugmentRecognizer:
                     continue
                 med_w = sorted(b[2] for b in sel)[1]
                 ar_med = med_w / float(max(med, 1))
-                score = (med / float(H)) * 120.0 + 3.0 + (1.5 if 4.2 <= ar_med <= 9.0 else 0.0)
+                score = (med / float(H)) * 120.0 + 3.0 + (1.5 if 3.4 <= ar_med <= 10.0 else 0.0)
                 out.append((score, sel))
             return out
 
@@ -246,9 +246,9 @@ class AugmentRecognizer:
         W, H = im.size
         gray = cv2.cvtColor(np.array(im), cv2.COLOR_RGB2GRAY)
         groups = self._find_name_groups(gray, W, H)
-        attempts = ((0.16, 0.55, 44), (0.28, 0.85, 76), (0.42, 1.05, 120))
+        attempts = ((0.08, 0.35, 44), (0.16, 0.55, 44), (0.28, 0.85, 76), (0.42, 1.05, 120))
         best_found = []
-        for boxes in groups[:3]:
+        for boxes in groups[:4]:
             found = []
             for (x, y, w, h) in boxes:
                 best = None
@@ -272,11 +272,10 @@ class AugmentRecognizer:
                         break
                 if best:
                     found.append(best)
-            if len(found) >= 2:
-                best_found = found
-                break
             if len(found) > len(best_found):
                 best_found = found
+            if len(found) >= len(boxes):
+                break
         by_id = {}
         for f in best_found:
             cur = by_id.get(f["id"])

@@ -67,6 +67,7 @@ class App:
         self._boxes_no_text_since = None
         self._heartbeat_ts = 0.0
         self._last_cap_save = 0.0
+        self._cursor_samples = []
         self._round_started_ts = 0.0
         self._round_rect = None
         self._clicks = []
@@ -78,6 +79,7 @@ class App:
         self.control = ControlWindow(self.root, self, self.ds, self.settings)
         self.overlay = Overlay(self.root, self.ds, self.settings)
         self.overlay.set_hotkeys(self.hotkey_labels())
+        self.overlay.set_toggle_callback(self.toggle_fold)
         self.overlay.set_visible(False)
         self.control.update_hotkey_label(self.hotkey_labels())
 
@@ -669,6 +671,12 @@ class App:
                     img.save(os.path.join(paths.log_dir(), "last_capture.png"))
             except Exception:
                 pass
+            if self.candidates:
+                cp = capture.cursor_pos()
+                if cp:
+                    self._cursor_samples.append((time.time(), float(cp[0]), float(cp[1])))
+                    if len(self._cursor_samples) > 30:
+                        self._cursor_samples = self._cursor_samples[-30:]
             if manual:
                 self.log("识别结果：%d 张（方法 %s，%s）" % (
                     cnt, res.get("method"), res.get("debug")))
@@ -786,13 +794,42 @@ class App:
         return bool(self.sim_active and self.sim_rect)
 
     def _infer_clicked_candidate(self, scored):
-        """Infer the picked card from recent mouse clicks inside one of the card columns."""
+        """Infer the picked card from recent mouse clicks (or cursor position) in a card column."""
         rect = self._round_rect
         if not rect:
-            return None
+            return None, None
         # allow clicks that happened right after a refresh, even if OCR caught up a moment later
         start_ts = getattr(self, "_round_started_ts", 0.0) - 2.5
         now = time.time()
+        orect = None
+        try:
+            if self.user_overlay_on and self.overlay.visible:
+                orect = getattr(self.overlay, "screen_rect", None)
+        except Exception:
+            orect = None
+
+        def in_overlay(x, y):
+            if not orect:
+                return False
+            ox, oy, ow, oh = orect
+            return (ox - 4 <= x <= ox + ow + 4) and (oy - 4 <= y <= oy + oh + 4)
+
+        def match_at(x, y):
+            best, best_d = None, 1e9
+            for c in scored:
+                sx, sy = c.get("screen_x"), c.get("screen_y")
+                if sx is None or sy is None:
+                    continue
+                # card body spans from above the name down to the bottom of the card
+                if y < sy - rect["height"] * 0.28 or y > sy + rect["height"] * 0.40:
+                    continue
+                d = abs(x - sx)
+                if d < best_d:
+                    best, best_d = c, d
+            if best is not None and best_d <= rect["width"] * 0.125:
+                return best
+            return None
+
         for item in reversed(list(self._clicks)):
             try:
                 ts, x, y = item
@@ -803,20 +840,29 @@ class App:
             if not (rect["left"] <= x <= rect["left"] + rect["width"]
                     and rect["top"] <= y <= rect["top"] + rect["height"]):
                 continue
-            best, best_d = None, 1e9
-            for c in scored:
-                sx, sy = c.get("screen_x"), c.get("screen_y")
-                if sx is None or sy is None:
-                    continue
-                # clicks below the card area (e.g. the reroll button) are not picks
-                if y > sy + rect["height"] * 0.30:
-                    continue
-                d = abs(x - sx)
-                if d < best_d:
-                    best, best_d = c, d
-            if best is not None and best_d <= rect["width"] * 0.125:
-                return best
-        return None
+            if in_overlay(x, y):
+                continue
+            c = match_at(x, y)
+            if c is not None:
+                return c, "click"
+
+        # fallback: where the mouse was resting while the cards were visible
+        for item in reversed(list(self._cursor_samples)):
+            try:
+                ts, x, y = item
+            except Exception:
+                continue
+            if ts < start_ts or now - ts > 8.0:
+                continue
+            if not (rect["left"] <= x <= rect["left"] + rect["width"]
+                    and rect["top"] <= y <= rect["top"] + rect["height"]):
+                continue
+            if in_overlay(x, y):
+                continue
+            c = match_at(x, y)
+            if c is not None:
+                return c, "cursor"
+        return None, None
 
     def _on_no_candidates(self, manual, src):
         if not manual and time.time() < self._suppress_until:
@@ -849,8 +895,9 @@ class App:
                 auto_id = None
                 auto_ts = 0.0
                 pick = None
+                how = None
                 if self.hero and round_by_pos and not self._round_pick_id and self._in_game_foreground():
-                    pick = self._infer_clicked_candidate(round_scored)
+                    pick, how = self._infer_clicked_candidate(round_scored)
                     if pick is not None and str(pick.get("id")) not in self.owned:
                         auto_id = str(pick.get("id"))
                         self.owned.append(auto_id)
@@ -860,11 +907,26 @@ class App:
                         auto_ts = time.time()
                         self._auto_picked = True
                         pk = (self.hotkey_labels().get("pick") or ["F9", "F10", "F11"])[:3]
-                        self.log("检测到点击选卡，已自动记录：%s（按 %s/%s/%s 可纠正）" % (
-                            pick.get("name"), pk[0], pk[1], pk[2]))
+                        if how == "cursor":
+                            self.log("根据鼠标位置推断选卡，已自动记录：%s（按 %s/%s/%s 可纠正）" % (
+                                pick.get("name"), pk[0], pk[1], pk[2]))
+                        else:
+                            self.log("检测到点击选卡，已自动记录：%s（按 %s/%s/%s 可纠正）" % (
+                                pick.get("name"), pk[0], pk[1], pk[2]))
                 if pick is None and self.hero and self._in_game_foreground() and not self._round_pick_id:
                     pk = (self.hotkey_labels().get("pick") or ["F9", "F10", "F11"])[:3]
-                    self.log("三选一界面已消失，未检测到选卡点击；按 %s/%s/%s 可记录你选的卡。" % (pk[0], pk[1], pk[2]))
+                    detail = ""
+                    try:
+                        if self._clicks:
+                            _t, _x, _y = self._clicks[-1]
+                            detail = "（最近点击 %d,%d）" % (int(_x), int(_y))
+                        elif self._cursor_samples:
+                            _t, _x, _y = self._cursor_samples[-1]
+                            detail = "（最近鼠标 %d,%d）" % (int(_x), int(_y))
+                    except Exception:
+                        pass
+                    self.log("三选一界面已消失，未检测到选卡点击%s；按 %s/%s/%s 可记录你选的卡。" % (
+                        detail, pk[0], pk[1], pk[2]))
                 self.last_round = {"by_pos": round_by_pos, "scored": round_scored, "auto": auto,
                                    "auto_id": auto_id, "auto_ts": auto_ts}
                 if auto and self.hero:
