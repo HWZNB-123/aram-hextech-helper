@@ -32,7 +32,7 @@
 
 ## 下载
 
-前往 **[Releases](https://github.com/HWZNB-123/aram-hextech-helper/releases/latest)** 下载 `海克斯助手_v1.3.1.zip`（约 115 MB），解压后双击 `海克斯助手.exe` 即可。
+前往 **[Releases](https://github.com/HWZNB-123/aram-hextech-helper/releases/latest)** 下载 [`HextechHelper-v1.3.1.zip`](https://github.com/HWZNB-123/aram-hextech-helper/releases/download/v1.3.1/HextechHelper-v1.3.1.zip)（约 115 MB），解压后双击 `海克斯助手.exe` 即可。
 
 - 游戏显示模式请设为 **「无边框」**（Borderless），全屏独占模式下透明悬浮窗无法覆盖。
 - 首次启动单文件 exe 需要解压，约 10–15 秒；之后每次启动很快。
