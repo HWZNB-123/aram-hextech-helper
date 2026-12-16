@@ -790,7 +790,8 @@ class App:
         rect = self._round_rect
         if not rect:
             return None
-        start_ts = getattr(self, "_round_started_ts", 0.0) - 0.4
+        # allow clicks that happened right after a refresh, even if OCR caught up a moment later
+        start_ts = getattr(self, "_round_started_ts", 0.0) - 2.5
         now = time.time()
         for item in reversed(list(self._clicks)):
             try:

@@ -301,7 +301,10 @@ class Overlay:
                 fit_txt = "适配 —"
             syn = c.get("bestSyn")
             syn_txt = "组合 " + self._g1(syn.get("gain")) if syn else "组合 —"
-            metrics = "收益 %s · %s · %s" % (self._g1(c.get("earnGain")), fit_txt, syn_txt)
+            if c.get("unrated"):
+                metrics = "新强化 · 暂无统计数据"
+            else:
+                metrics = "收益 %s · %s · %s" % (self._g1(c.get("earnGain")), fit_txt, syn_txt)
             metrics = T.ellipsis(d, metrics, T.get_font(9 * s), W - pad - tx - int(2 * s))
             d.text((tx, y + int(29 * s)), metrics, font=T.get_font(9 * s), fill=T.MUTED)
             # inline hotkey hint + build direction

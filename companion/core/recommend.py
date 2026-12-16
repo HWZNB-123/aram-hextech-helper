@@ -70,6 +70,10 @@ def score_candidate(ds, champ, au_meta, other_ids, owned_ids):
     tempo = clamp(tempo)
 
     total = clamp(earn_score * .4 + fit_score * .25 + syn_score * .25 + tempo * .10)
+    # an augment with no statistics yet (newly added card): keep it neutral instead of low-scoring it
+    unrated = (earn_gain is None and fit_gain is None and fit_rank is None and best_syn is None)
+    if unrated:
+        total = 50
 
     # synergy with already-owned augments (shown separately, not in score)
     owned_combos = []
@@ -103,7 +107,7 @@ def score_candidate(ds, champ, au_meta, other_ids, owned_ids):
         "globalTier": aug.get("globalTier"), "globalRank": aug.get("globalRank"),
         "globalWinRate": aug.get("globalWinRate"), "pickRate": aug.get("pickRate"),
         "sample": (hero_au or {}).get("sampleCount") or aug.get("totalSample"),
-        "ownedCombos": owned_combos,
+        "ownedCombos": owned_combos, "unrated": unrated,
         "build": {
             "archetypeCn": (build or {}).get("archetypeCn") or "",
             "winRate": (build or {}).get("buildWinRate"),
@@ -201,6 +205,11 @@ def refresh_suggestion(cands):
     """Advice for the reroll decision based on the three offered augments."""
     if not cands:
         return None
+    if all(c.get("unrated") for c in cands):
+        return {"kind": "neutral", "text": "新强化暂无统计，可自行判断或保留"}
+    rated = [c for c in cands if not c.get("unrated")]
+    if rated:
+        cands = rated
     top = max(cands, key=lambda c: c.get("total") or 0)
     strong = (top.get("total") or 0) >= 74
     if not strong:

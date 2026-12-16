@@ -35,10 +35,11 @@ class AugmentRecognizer:
         return self._engine
 
     # ---- fuzzy name matching ----
-    def _match_line(self, text, min_score=0.5):
+    def _match_line(self, text, min_score=0.62):
         nl = norm_text(text)
         if len(nl) < 2:
             return None
+        raw = str(text or "").strip().strip("\u3000 ")
         best = None
         for aid, name, nn in self._names:
             if not nn:
@@ -51,20 +52,25 @@ class AugmentRecognizer:
                 ratio = difflib.SequenceMatcher(None, nl, nn).ratio()
                 recall = sum(1 for ch in set(nl) if ch in nn) / max(len(set(nl)), 1)
                 score = max(ratio, ratio * 0.6 + recall * 0.4)
-            if best is None or score > best[0]:
-                best = (score, aid, name)
-        if best and best[0] >= min_score:
-            return best
+            # prefer the exact spelling (e.g. 罪恶快感！ vs 罪恶快感) on equal fuzzy scores
+            key = score + (0.001 if raw == name else 0.0)
+            if best is None or key > best[0]:
+                best = (key, score, aid, name)
+        if best and best[1] >= min_score:
+            return (min(best[0], 1.0), best[2], best[3])
         return None
 
     # ---- fast path ----
     @staticmethod
-    def _find_name_boxes(gray, W, H):
-        """Locate the three card-name text lines (wide & short bright rows)."""
+    def _find_name_groups(gray, W, H):
+        """Return candidate title-row groups (each = 3 boxes), most title-like first."""
         y0, y1 = int(H * 0.28), int(H * 0.58)
         band = gray[y0:y1, :]
+        min_h = max(4, int(H * 0.0145))
+        max_h = max(min_h + 2, int(H * 0.045))
+        min_w, max_w = W * 0.035, W * 0.34
 
-        def best_for(thr):
+        def groups_for(thr):
             bright = cv2.threshold(band, thr, 255, cv2.THRESH_BINARY)[1]
             kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (max(3, int(W * 0.012)), 1))
             merged = cv2.dilate(bright, kernel, iterations=2)
@@ -72,12 +78,12 @@ class AugmentRecognizer:
             boxes = []
             for c in cnts:
                 x, y, w, h = cv2.boundingRect(c)
-                if w < W * 0.035 or w > W * 0.40:
+                if w < min_w or w > max_w:
                     continue
-                if h < max(4, H * 0.008) or h > H * 0.055:
+                if h < min_h or h > max_h:
                     continue
-                # card-name lines are wide and short; icon highlights are taller blobs
-                if h > w * 0.40:
+                ar = w / float(max(h, 1))
+                if ar < 3.8 or ar > 13.0:
                     continue
                 cx = x + w / 2.0
                 if cx < W * 0.14 or cx > W * 0.86:
@@ -97,12 +103,12 @@ class AugmentRecognizer:
                 if not placed:
                     groups.append({"cy": cy, "items": [b]})
 
-            best = None
+            out = []
             for g in groups:
                 items = g["items"]
                 hs = sorted(i[3] for i in items)
                 med = hs[len(hs) // 2]
-                items = [i for i in items if abs(i[3] - med) <= max(1, med * 0.30)]
+                items = [i for i in items if abs(i[3] - med) <= max(1, med * 0.25)]
                 items.sort(key=lambda b: b[0])
                 sel = []
                 for b in items:
@@ -111,29 +117,31 @@ class AugmentRecognizer:
                         sel.append(b)
                 if len(sel) != 3:
                     continue
-                # the three choice cards are evenly spaced around 27% / 50% / 73% of the width
                 cs = sorted(b[0] + b[2] / 2.0 for b in sel)
                 fr = [c / float(W) for c in cs]
                 g1, g2 = fr[1] - fr[0], fr[2] - fr[1]
                 if not (0.16 <= fr[0] <= 0.36 and 0.42 <= fr[1] <= 0.58 and 0.64 <= fr[2] <= 0.84
                         and 0.15 <= g1 <= 0.33 and 0.15 <= g2 <= 0.33 and abs(g1 - g2) <= 0.07):
                     continue
-                score = len(sel) + min(sum(b[2] * b[3] for b in sel) / max(W * H * 0.01, 1), 3.0) + 5
-                if best is None or score > best[0]:
-                    best = (score, sel)
-            return best
+                med_w = sorted(b[2] for b in sel)[1]
+                ar_med = med_w / float(max(med, 1))
+                score = (med / float(H)) * 120.0 + 3.0 + (1.5 if 4.2 <= ar_med <= 9.0 else 0.0)
+                out.append((score, sel))
+            return out
 
-        overall = None
+        merged = {}
         for thr in (150, 130, 175, 110):
-            r = best_for(thr)
-            if r is None:
-                continue
-            if overall is None or r[0] > overall[0]:
-                overall = r
-            if len(r[1]) >= 3 and r[0] >= 8:
-                break
-        sel = sorted(overall[1], key=lambda b: b[0])[:3] if overall else []
-        return sel
+            for score, sel in groups_for(thr):
+                key = tuple(sorted(sel))
+                if key not in merged or score > merged[key][0]:
+                    merged[key] = (score, sel)
+        ordered = sorted(merged.values(), key=lambda item: -item[0])
+        return [sel for _, sel in ordered[:4]]
+
+    @classmethod
+    def _find_name_boxes(cls, gray, W, H):
+        groups = cls._find_name_groups(gray, W, H)
+        return groups[0] if groups else []
 
     def _recognize_crop(self, pil_crop, min_h=44):
         if pil_crop.height < min_h:
@@ -237,33 +245,40 @@ class AugmentRecognizer:
         im = image.convert("RGB")
         W, H = im.size
         gray = cv2.cvtColor(np.array(im), cv2.COLOR_RGB2GRAY)
-        boxes = self._find_name_boxes(gray, W, H)
-        found = []
+        groups = self._find_name_groups(gray, W, H)
         attempts = ((0.16, 0.55, 44), (0.28, 0.85, 76), (0.42, 1.05, 120))
-        for (x, y, w, h) in boxes:
-            best = None
-            for (px, py, min_h) in attempts:
-                crop = im.crop((max(0, x - int(w * px)), max(0, y - int(h * py)),
-                                min(W, x + w + int(w * px)), min(H, y + h + int(h * py))))
-                text, conf = self._recognize_crop(crop, min_h=min_h)
-                m = self._match_line(text)
-                if not m:
-                    continue
-                score, aid, name = m
-                combined = score * 0.7 + min(conf, 1.0) * 0.3
-                if combined < 0.55:
-                    continue
-                cand = {"id": aid, "name": name, "match": round(score, 3), "conf": round(conf, 3),
-                        "rank_score": round(combined, 3), "x": x + w / 2.0, "y": y + h / 2.0,
-                        "text": text, "method": "ocr"}
-                if best is None or cand["rank_score"] > best["rank_score"]:
-                    best = cand
-                if combined >= 0.92:
-                    break
-            if best:
-                found.append(best)
+        best_found = []
+        for boxes in groups[:3]:
+            found = []
+            for (x, y, w, h) in boxes:
+                best = None
+                for (px, py, min_h) in attempts:
+                    crop = im.crop((max(0, x - int(w * px)), max(0, y - int(h * py)),
+                                    min(W, x + w + int(w * px)), min(H, y + h + int(h * py))))
+                    text, conf = self._recognize_crop(crop, min_h=min_h)
+                    m = self._match_line(text)
+                    if not m:
+                        continue
+                    score, aid, name = m
+                    combined = score * 0.7 + min(conf, 1.0) * 0.3
+                    if combined < 0.60:
+                        continue
+                    cand = {"id": aid, "name": name, "match": round(score, 3), "conf": round(conf, 3),
+                            "rank_score": round(combined, 3), "x": x + w / 2.0, "y": y + h / 2.0,
+                            "text": text, "method": "ocr"}
+                    if best is None or cand["rank_score"] > best["rank_score"]:
+                        best = cand
+                    if combined >= 0.92:
+                        break
+                if best:
+                    found.append(best)
+            if len(found) >= 2:
+                best_found = found
+                break
+            if len(found) > len(best_found):
+                best_found = found
         by_id = {}
-        for f in found:
+        for f in best_found:
             cur = by_id.get(f["id"])
             if cur is None or f["rank_score"] > cur["rank_score"]:
                 by_id[f["id"]] = f
@@ -273,7 +288,7 @@ class AugmentRecognizer:
             "candidates": ordered,
             "count": len(ordered),
             "method": "fast",
-            "debug": {"boxes": len(boxes)},
+            "debug": {"groups": len(groups), "boxes": len(groups[0]) if groups else 0},
         }
 
     # ---- slow fallback: full detection OCR over card region ----
