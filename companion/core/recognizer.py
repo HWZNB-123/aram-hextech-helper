@@ -79,6 +79,9 @@ class AugmentRecognizer:
                 # card-name lines are wide and short; icon highlights are taller blobs
                 if h > w * 0.40:
                     continue
+                cx = x + w / 2.0
+                if cx < W * 0.14 or cx > W * 0.86:
+                    continue
                 boxes.append((int(x), int(y + y0), int(w), int(h)))
 
             groups = []
@@ -106,11 +109,16 @@ class AugmentRecognizer:
                     cx = b[0] + b[2] / 2.0
                     if all(abs(cx - (s[0] + s[2] / 2.0)) > W * 0.12 for s in sel):
                         sel.append(b)
-                if not sel:
+                if len(sel) != 3:
                     continue
-                score = len(sel) + min(sum(b[2] * b[3] for b in sel) / max(W * H * 0.01, 1), 3.0)
-                if len(sel) >= 3:
-                    score += 5
+                # the three choice cards are evenly spaced around 27% / 50% / 73% of the width
+                cs = sorted(b[0] + b[2] / 2.0 for b in sel)
+                fr = [c / float(W) for c in cs]
+                g1, g2 = fr[1] - fr[0], fr[2] - fr[1]
+                if not (0.16 <= fr[0] <= 0.36 and 0.42 <= fr[1] <= 0.58 and 0.64 <= fr[2] <= 0.84
+                        and 0.15 <= g1 <= 0.33 and 0.15 <= g2 <= 0.33 and abs(g1 - g2) <= 0.07):
+                    continue
+                score = len(sel) + min(sum(b[2] * b[3] for b in sel) / max(W * H * 0.01, 1), 3.0) + 5
                 if best is None or score > best[0]:
                     best = (score, sel)
             return best
@@ -286,46 +294,42 @@ class AugmentRecognizer:
         for box, text, conf in (result or []):
             xs = [float(p[0]) for p in box]
             ys = [float(p[1]) for p in box]
-            lines.append({
-                "text": text, "conf": float(conf),
-                "x": sum(xs) / 4.0 / scale + w * x0,
-                "y": sum(ys) / 4.0 / scale + h * y0,
-            })
+            bw = (max(xs) - min(xs)) / scale
+            bh = (max(ys) - min(ys)) / scale
+            cx = sum(xs) / 4.0 / scale + w * x0
+            cy = sum(ys) / 4.0 / scale + h * y0
+            lines.append({"text": text, "conf": float(conf), "x": cx, "y": cy, "bw": bw, "bh": bh})
         matches = []
         for ln in lines:
-            m = self._match_line(ln["text"])
+            # only card-title-sized lines inside the title band (skip skill descriptions etc.)
+            if not (h * 0.28 <= ln["y"] <= h * 0.58):
+                continue
+            if ln["bh"] < h * 0.008 or ln["bh"] > h * 0.060:
+                continue
+            if ln["bw"] < w * 0.020 or ln["bw"] > w * 0.30:
+                continue
+            if ln["bw"] < ln["bh"] * 1.7:
+                continue
+            m = self._match_line(ln["text"], min_score=0.60)
             if not m:
                 continue
             score, aid, name = m
             combined = score * 0.7 + min(ln["conf"], 1.0) * 0.3
-            if combined >= 0.55:
-                matches.append({
-                    "id": aid, "name": name, "match": round(score, 3), "conf": round(ln["conf"], 3),
-                    "rank_score": round(combined, 3), "x": ln["x"], "y": ln["y"], "text": ln["text"],
-                })
-        band = max(8.0, h * 0.045)
-        clusters = []
-        for m in sorted(matches, key=lambda x: x["y"]):
-            placed = False
-            for cl in clusters:
-                if abs(cl["y"] - m["y"]) <= band:
-                    cl["items"].append(m)
-                    cl["y"] = sum(i["y"] for i in cl["items"]) / len(cl["items"])
-                    placed = True
-                    break
-            if not placed:
-                clusters.append({"y": m["y"], "items": [m]})
-        chosen = None
-        if clusters:
-            chosen = max(clusters, key=lambda cl: (len({i["id"] for i in cl["items"]}),
-                                                   sum(i["rank_score"] for i in cl["items"])))
-        items = chosen["items"] if chosen else matches
-        by_id = {}
-        for m in items:
-            cur = by_id.get(m["id"])
+            if combined < 0.60:
+                continue
+            matches.append({
+                "id": aid, "name": name, "match": round(score, 3), "conf": round(ln["conf"], 3),
+                "rank_score": round(combined, 3), "x": ln["x"], "y": ln["y"], "text": ln["text"],
+            })
+        # keep only the best match per card column (prevents two cards marked as "left")
+        cols = {}
+        for m in matches:
+            frac = m["x"] / float(max(w, 1))
+            pos = 0 if frac < 0.39 else (1 if frac < 0.61 else 2)
+            cur = cols.get(pos)
             if cur is None or m["rank_score"] > cur["rank_score"]:
-                by_id[m["id"]] = m
-        ordered = sorted(by_id.values(), key=lambda m: m["x"])[:3]
+                cols[pos] = m
+        ordered = [cols[k] for k in sorted(cols) if k in cols][:3]
         return {
             "ok": len(ordered) >= 2,
             "candidates": ordered,
