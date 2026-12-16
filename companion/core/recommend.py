@@ -69,25 +69,39 @@ def score_candidate(ds, champ, au_meta, other_ids, owned_ids):
         tempo -= 8
     tempo = clamp(tempo)
 
-    total = clamp(earn_score * .4 + fit_score * .25 + syn_score * .25 + tempo * .10)
-    # an augment with no statistics yet (newly added card): keep it neutral instead of low-scoring it
-    unrated = (earn_gain is None and fit_gain is None and fit_rank is None and best_syn is None)
-    if unrated:
-        total = 50
-
-    # synergy with already-owned augments (shown separately, not in score)
+    # synergy with already-owned augments (now part of the score once at least one augment is owned)
     owned_combos = []
+    best_owned = None
     for oid in owned_ids or []:
         p = ds.pair(aid, oid)
         if not p:
             continue
         partner = ds.augment(oid)
-        owned_combos.append({
+        item = {
             "partnerId": str(oid),
             "partnerName": (partner or {}).get("name") or ("#" + str(oid)),
             "gain": p.get("gain"), "win": p.get("win"), "sample": p.get("sample"),
-        })
+        }
+        owned_combos.append(item)
+        if (p.get("sample") or 0) >= 300 and (best_owned is None or (p.get("gain") or -999) > (best_owned.get("gain") or -999)):
+            best_owned = item
     owned_combos.sort(key=lambda x: -(x.get("gain") or 0))
+    if owned_ids:
+        if best_owned is not None:
+            owned_syn_score = clamp(50 + (best_owned.get("gain") or 0) * 5.0)
+        else:
+            owned_syn_score = 50
+    else:
+        owned_syn_score = 50
+
+    # an augment with no statistics yet (newly added card): keep it neutral instead of low-scoring it
+    unrated = (earn_gain is None and fit_gain is None and fit_rank is None and best_syn is None and best_owned is None)
+    if unrated:
+        total = 50
+    elif owned_ids:
+        total = clamp(earn_score * .35 + fit_score * .20 + syn_score * .15 + owned_syn_score * .20 + tempo * .10)
+    else:
+        total = clamp(earn_score * .40 + fit_score * .25 + syn_score * .25 + tempo * .10)
 
     build = ds.build_for_augment(champ, aid)
 
@@ -107,7 +121,8 @@ def score_candidate(ds, champ, au_meta, other_ids, owned_ids):
         "globalTier": aug.get("globalTier"), "globalRank": aug.get("globalRank"),
         "globalWinRate": aug.get("globalWinRate"), "pickRate": aug.get("pickRate"),
         "sample": (hero_au or {}).get("sampleCount") or aug.get("totalSample"),
-        "ownedCombos": owned_combos, "unrated": unrated,
+        "ownedCombos": owned_combos, "ownedBestSyn": best_owned,
+        "ownedSynScore": owned_syn_score, "unrated": unrated,
         "build": {
             "archetypeCn": (build or {}).get("archetypeCn") or "",
             "winRate": (build or {}).get("buildWinRate"),
@@ -160,7 +175,8 @@ def recommend_candidates(ds, champ, aug_ids, owned_ids=None):
             continue
         others = [x for x in aug_ids if x != aid]
         result.append(score_candidate(ds, champ, meta, others, owned_ids))
-    result.sort(key=lambda x: (-x["total"], -x["earnScore"]))
+    result.sort(key=lambda x: (-x["total"], -x["earnScore"],
+                               -((x.get("ownedBestSyn") or {}).get("gain") or 0)))
     return result
 
 
@@ -216,7 +232,13 @@ def refresh_suggestion(cands):
         strong = any((c.get("globalRank") or 999) <= 12 for c in cands)
     if not strong:
         strong = any(((c.get("bestSyn") or {}).get("gain") or 0) >= 8 for c in cands)
-    weak = all((c.get("total") or 0) < 50 for c in cands) and not any((c.get("globalRank") or 999) <= 30 for c in cands)
+    if not strong:
+        strong = any(((c.get("ownedBestSyn") or {}).get("gain") or 0) >= 7.0 for c in cands)
+    has_owned_link = any(((c.get("ownedBestSyn") or {}).get("gain") or 0) > 0
+                         for c in cands if not c.get("unrated"))
+    weak = (all((c.get("total") or 0) < 50 for c in cands)
+            and not any((c.get("globalRank") or 999) <= 30 for c in cands)
+            and not has_owned_link)
     if strong:
         return {"kind": "keep", "text": "建议保留：这组有高价值强化"}
     if weak:

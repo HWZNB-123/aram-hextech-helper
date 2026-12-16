@@ -402,9 +402,13 @@ class ControlWindow:
         for i, c in enumerate(cands[:3]):
             pos = c.get("pos", i)
             tag = "  ★首推" if c.get("best") else ""
-            txt = "%d  %s   %s 分   %s%s" % (
+            obs = c.get("ownedBestSyn")
+            link = ""
+            if obs and obs.get("gain") is not None:
+                link = "  联动%s %+.1f%%" % (obs.get("partnerName") or "", obs.get("gain") or 0)
+            txt = "%d  %s   %s 分   %s%s%s" % (
                 pos + 1, c.get("name"), c.get("total"),
-                c.get("build", {}).get("archetypeCn") if c.get("build") else "", tag)
+                c.get("build", {}).get("archetypeCn") if c.get("build") else "", link, tag)
             b = tk.Button(self.cand_frame, text=txt, command=lambda idx=pos: self.app.mark_pick(idx),
                           bg="#1a2740" if not c.get("best") else "#2a3148",
                           fg=GOLD if c.get("best") else TEXT, relief="flat",

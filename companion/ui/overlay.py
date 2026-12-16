@@ -331,13 +331,14 @@ class Overlay:
         rec_build = data.get("rec_build") or {}
         rb_items = (rec_build.get("six") or [])[:6]
         advice = data.get("advice")
+        owned_ids = data.get("owned") or []
         hero_name = data.get("hero") or ""
         has_hero = bool(hero_name) and hero_name != "未识别英雄"
         pad = int(10 * s)
         W = int(BASE_W * s)
         head_h = int(34 * s)
         advice_h = int(25 * s) if advice else 0
-        row_h = int(74 * s)
+        row_h = int((90 if owned_ids else 74) * s)
         gap = int(6 * s)
         foot_h = int(22 * s)
         blk_next = rec_build.get("next_text")
@@ -414,6 +415,19 @@ class Overlay:
                 build_txt = "按%s → 指定英雄后显示专属出装" % key
             build_txt = T.ellipsis(d, build_txt, T.get_font(9.2 * s), W - pad - tx - int(2 * s))
             d.text((tx, y + int(46 * s)), build_txt, font=T.get_font(9.2 * s), fill=T.GOLD_DIM)
+            if owned_ids:
+                obs = c.get("ownedBestSyn")
+                if obs and obs.get("gain") is not None:
+                    pg = obs.get("gain") or 0
+                    link_txt = "联动 已选「%s」%s" % (obs.get("partnerName") or "", self._g1(pg))
+                    if obs.get("sample"):
+                        link_txt += " · %s局" % format(int(obs["sample"]), ",")
+                    link_col = T.GOOD if pg > 0 else (T.MUTED if pg == 0 else T.GOLD_DIM)
+                else:
+                    link_txt = "联动 已选：暂无实测组合（样本≥300局计入）"
+                    link_col = T.DIM
+                link_txt = T.ellipsis(d, link_txt, T.get_font(8.8 * s), W - pad - tx - int(2 * s))
+                d.text((tx, y + int(63 * s)), link_txt, font=T.get_font(8.8 * s), fill=link_col)
             y += row_h + gap
 
         # persistent recommended build block
@@ -530,10 +544,15 @@ class Overlay:
         pos = int(top.get("pos", 0))
         keys = self.hotkeys.get("pick") or ["F9", "F10", "F11"]
         key = keys[pos] if pos < len(keys) else ""
-        m = "按%s选 · 收益 %s · 适配 %s" % (
-            key, T.fmt_gain(top.get("earnGain")),
-            ("#" + str(top.get("fitRank"))) if top.get("fitRank") and top.get("fitGain") is None
-            else T.fmt_gain(top.get("fitGain")))
+        obs = top.get("ownedBestSyn")
+        if data.get("owned") and obs and obs.get("gain") is not None:
+            m = "联动「%s」%s · 收益 %s" % (
+                obs.get("partnerName") or "", self._g1(obs.get("gain")), self._g1(top.get("earnGain")))
+        else:
+            m = "按%s选 · 收益 %s · 适配 %s" % (
+                key, T.fmt_gain(top.get("earnGain")),
+                ("#" + str(top.get("fitRank"))) if top.get("fitRank") and top.get("fitGain") is None
+                else T.fmt_gain(top.get("fitGain")))
         d.text((tx, y + int(31 * s)), T.ellipsis(d, m, T.get_font(9 * s), W - pad - tx - int(30 * s)),
                font=T.get_font(9 * s), fill=T.MUTED)
         b = top.get("build") or {}
