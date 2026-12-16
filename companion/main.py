@@ -66,6 +66,7 @@ class App:
         self._no_card_since = None
         self._boxes_no_text_since = None
         self._heartbeat_ts = 0.0
+        self._last_cap_save = 0.0
         self._round_started_ts = 0.0
         self._round_rect = None
         self._clicks = []
@@ -124,6 +125,11 @@ class App:
     def _warm_up(self):
         try:
             self.recognizer.warm_up()
+            try:
+                from PIL import Image as _PILImage
+                self.recognizer.precheck(_PILImage.new("RGB", (2560, 1440)))
+            except Exception:
+                pass
             self.log("OCR 引擎已就绪。")
         except Exception as e:
             self.log("OCR 初始化失败：%r" % (e,))
@@ -586,6 +592,30 @@ class App:
         self.ui(self.control.log, "手动触发识别…")
         threading.Thread(target=self._scan_worker, args=(True,), daemon=True).start()
 
+    def _mask_overlay(self, img, rect):
+        """Black out our own overlay region so its text never pollutes OCR."""
+        try:
+            if not getattr(self, "user_overlay_on", True):
+                return img
+            ov = getattr(self, "overlay", None)
+            if ov is None or not getattr(ov, "visible", False):
+                return img
+            orect = getattr(ov, "screen_rect", None)
+            if not orect:
+                return img
+            ox, oy, ow, oh = orect
+            left = max(0, int(ox - rect["left"]))
+            top = max(0, int(oy - rect["top"]))
+            right = min(img.width, int(ox + ow - rect["left"]))
+            bottom = min(img.height, int(oy + oh - rect["top"]))
+            if right - left < 2 or bottom - top < 2:
+                return img
+            out = img.copy()
+            out.paste((0, 0, 0), (left, top, right, bottom))
+            return out
+        except Exception:
+            return img
+
     def _scan_worker(self, manual):
         rect, src = self._current_rect(manual)
         if not rect:
@@ -596,10 +626,7 @@ class App:
         self.scanning = True
         try:
             img = capture.grab_rect(rect)
-            try:
-                img.save(os.path.join(paths.log_dir(), "last_capture.png"))
-            except Exception:
-                pass
+            img = self._mask_overlay(img, rect)
             pc = None
             if not manual:
                 # cheap scene gate: skip OCR entirely when no card-name rows exist
@@ -635,6 +662,13 @@ class App:
                         self.log("检测到三选一文字行，但未识别出强化名，继续尝试…")
             elif not manual:
                 self._boxes_no_text_since = None
+            try:
+                now_ts = time.time()
+                if manual or (pc is not None and pc >= 2 and cnt < 2) or (now_ts - self._last_cap_save >= 15.0):
+                    self._last_cap_save = now_ts
+                    img.save(os.path.join(paths.log_dir(), "last_capture.png"))
+            except Exception:
+                pass
             if manual:
                 self.log("识别结果：%d 张（方法 %s，%s）" % (
                     cnt, res.get("method"), res.get("debug")))
@@ -723,7 +757,6 @@ class App:
         advice = recommend.refresh_suggestion(scored)
         self.ui(self.control.set_candidates, by_pos)
         self.ui(self.overlay.show_recommend, hero_name, scored, self.owned, rec_build, advice)
-        self.ui(self.overlay.set_visible, True)
         self.ui(self._refresh_overlay_visibility)
         names = "、".join("%s(%s)" % (c["name"], c["posLabel"]) for c in by_pos)
         self.log("识别到 %d 张：%s ｜ 首推：%s %d 分%s" % (
@@ -775,7 +808,7 @@ class App:
                 if sx is None or sy is None:
                     continue
                 # clicks below the card area (e.g. the reroll button) are not picks
-                if y > sy + rect["height"] * 0.12:
+                if y > sy + rect["height"] * 0.30:
                     continue
                 d = abs(x - sx)
                 if d < best_d:
@@ -1009,8 +1042,18 @@ class App:
         try:
             from pynput import keyboard
 
+            held = set()
+
+            def on_release(key):
+                name = getattr(key, "name", None) or ""
+                held.discard(name)
+
             def on_press(key):
                 name = getattr(key, "name", None) or ""
+                if name and name in held:
+                    return
+                if name:
+                    held.add(name)
                 hk = self._hotkeys
                 if name and name == hk.get("scan"):
                     self.scan_now()
@@ -1029,7 +1072,7 @@ class App:
                 elif name and name == hk.get("control"):
                     self.ui(self._show_control)
 
-            self._kb_listener = keyboard.Listener(on_press=on_press)
+            self._kb_listener = keyboard.Listener(on_press=on_press, on_release=on_release)
             self._kb_listener.daemon = True
             self._kb_listener.start()
         except Exception as e:
