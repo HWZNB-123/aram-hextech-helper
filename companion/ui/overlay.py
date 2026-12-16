@@ -37,6 +37,7 @@ class Overlay:
         self._photo = None
         self.rect = None
         self.hotkeys = {k: (list(v) if isinstance(v, list) else v) for k, v in DEFAULT_HOTKEYS.items()}
+        self.screen_rect = None
         self.dragging = False
         self._drag_off = None
         self._on_pos_saved = None
@@ -54,6 +55,7 @@ class Overlay:
             self.win.attributes("-topmost", True)
             self.refresh()
         else:
+            self.screen_rect = None
             self.win.withdraw()
 
     def show_recommend(self, hero_name, candidates, owned=None, rec_build=None, advice=None):
@@ -152,6 +154,7 @@ class Overlay:
             self.win.geometry("%dx%d+%d+%d" % (w, h, x, y))
             self.win.attributes("-topmost", True)
             self.win.attributes("-alpha", float(self.settings.get("opacity", 0.94)))
+            self.screen_rect = (int(x), int(y), int(w), int(h))
         except Exception:
             pass
 
